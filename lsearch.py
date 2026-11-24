@@ -1469,6 +1469,7 @@ def _spread_ap(primes, scale, n_loc, idx, total, fixed=None):
     return out
 
 
+BETA_REPROBE_DIGITS = 10   # search() measures the phase limits again once wp has risen this much
 DEDUP_PRIMES = 3        # number of (smallest) primes used to decide if two candidates
 #                         are the same L-function (a_2, a_3, a_5)
 
@@ -1693,7 +1694,8 @@ def search_landscape(landscape, euler, point, boxsize, accuracy, working_precisi
             res = search(landscape, euler, point, boxsize, accuracy, working_precision,
                          target_box, guess=guess, eps_guess=eps_guess, max_iter=max_iter,
                          wander_dist=wander_dist, timeout=None, abandon_patience=0,
-                         explore_wp_cap=explore_wp_cap, beta_limits=beta_limits,
+                         explore_wp_cap=explore_wp_cap, beta_limits=beta_limits, beta_wp=explore_wp,
+                         nonneg_beta=nonneg_beta,
                          root_finder=root_finder, weight_set=weight_set, in_order=in_order,
                          strict_seq=strict_seq, refine_coeffs=refine_coeffs, verbose=verbose)
             res["secs"] = time.time() - t0
@@ -1760,7 +1762,8 @@ def search_landscape(landscape, euler, point, boxsize, accuracy, working_precisi
                    target_box, guess=cand["ap"], eps_guess=cand["epsilon"],
                    max_iter=sharpen_iters, wander_dist=wander_dist, timeout=refine_timeout,
                    abandon_patience=0, explore_wp_cap=explore_wp_cap,
-                   beta_limits=beta_limits, root_finder=root_finder,
+                   beta_limits=beta_limits, beta_wp=explore_wp,
+                   nonneg_beta=nonneg_beta, root_finder=root_finder,
                    weight_set=weight_set, in_order=in_order, strict_seq=strict_seq,
                    refine_coeffs=False, verbose=False)
         sol = r.get("sol")
@@ -1819,7 +1822,8 @@ def search_landscape(landscape, euler, point, boxsize, accuracy, working_precisi
                      eps_guess=cand["epsilon"], max_iter=max_iter,
                      wander_dist=wander_dist, timeout=refine_timeout,
                      abandon_patience=abandon_patience, explore_wp_cap=explore_wp_cap,
-                     beta_limits=beta_limits, root_finder=root_finder,
+                     beta_limits=beta_limits, beta_wp=explore_wp,
+                     nonneg_beta=nonneg_beta, root_finder=root_finder,
                      weight_set=weight_set, in_order=in_order, strict_seq=strict_seq,
                      refine_coeffs=refine_coeffs,
                      known_check=(known.match if known is not None else None),
@@ -1867,7 +1871,7 @@ def search(landscape, euler, point, boxsize, accuracy, working_precision, target
            refine_coeffs=True, timeout=600, solve_restarts=6, abandon_patience=6,
            box_angle_step=mpf("2.39996"), explore_wp_cap=0, beta_limits=None,
            nonneg_beta=False, root_finder=None, weight_set=None, in_order=False,
-           strict_seq=False, known_check=None, verbose=True):
+           strict_seq=False, known_check=None, beta_wp=None, verbose=True):
     """Iterative search (Steps 1-8): move a triangular box toward an L-function, raising
     the accuracy (to tighten the spectral-parameter cloud) and the working precision (to
     keep the cloud points trustworthy) as the box shrinks.
@@ -1908,7 +1912,16 @@ def search(landscape, euler, point, boxsize, accuracy, working_precision, target
 
     ``known_check(point, ap)``, if given, is called after every iteration with the cloud
     centre and the coefficients; when it returns a match (not None) the search stops with
-    status 'known' instead of refining an L-point that is already known (see known.py)."""
+    status 'known' instead of refining an L-point that is already known (see known.py).
+
+    The phase (beta) limits are measured again, at the current point, whenever the working
+    precision has risen BETA_REPROBE_DIGITS or more above the precision they were last
+    measured at: measured at a low precision they stop short, so the weight functions are
+    poorer and more terms are needed (for entry 100 of R0R0R0N1, |beta| <= 1.356 at
+    precision 62 but 1.656 at 92).  `beta_wp` is the precision the given `beta_limits`
+    were measured at (default: working_precision).  A step always uses the limits measured
+    at the highest precision not above its own.  Each retry of a box step at a higher
+    precision rotates the test points by a further box_angle_step."""
     point = (mpf(point[0]), mpf(point[1]))
     boxsize = mpf(boxsize)
     target = mpf(target_box)
@@ -1932,6 +1945,27 @@ def search(landscape, euler, point, boxsize, accuracy, working_precision, target
     if beta_limits is None:
         beta_limits = _beta_limits(landscape, point, int(round(accuracy)), wp,
                                    nonneg_beta=nonneg_beta)
+        beta_wp = wp
+    probes = {int(beta_wp if beta_wp is not None else wp): beta_limits}   # wp -> limits
+
+    def _limits_for(wp, point):
+        """The phase limits for a box step at working precision wp: re-measured at wp if
+        wp is BETA_REPROBE_DIGITS or more above the highest precision measured so far,
+        else those measured at the highest precision not above wp (the lowest if none)."""
+        top = max(probes)
+        if wp >= top + BETA_REPROBE_DIGITS:
+            t = time.time()
+            mp.dps = wp
+            probes[wp] = _beta_limits(landscape, point, int(round(accuracy)), wp,
+                                      nonneg_beta=nonneg_beta)
+            if True:            # always shown: it changes the equations used from here on
+                print(f"   (phase limits measured again at wp {wp}: "
+                      f"+{mpmath.nstr(probes[wp][0], 4)} / -{mpmath.nstr(probes[wp][1], 4)}, "
+                      f"were +{mpmath.nstr(probes[top][0], 4)} / -{mpmath.nstr(probes[top][1], 4)} "
+                      f"at wp {top}  [{time.time() - t:.0f} s])")
+            return probes[wp]
+        below = [w for w in probes if w <= wp]
+        return probes[max(below) if below else min(probes)]
 
     def _timed_out():
         # the time limit only guards the search for an INITIAL solution; once the box has
@@ -1962,6 +1996,7 @@ def search(landscape, euler, point, boxsize, accuracy, working_precision, target
         bs = cond = center = spread = None
         good = None      # last SUCCESSFUL (bs, center, spread, cond, wp, rough) this iter
         rough = False    # accepted step at capped, under-precision wp -> spread untrustworthy
+        raised = 0       # retries at a higher wp in this iteration (each rotates the stencil)
         for attempt in range(12):
             if _timed_out():
                 return {"status": "timeout", "reason": "time limit", "iter": it,
@@ -1972,11 +2007,16 @@ def search(landscape, euler, point, boxsize, accuracy, working_precision, target
             # Sampling the detectors along ever-different directions averages out an
             # orientation-dependent cloud bias rather than letting it drive a persistent
             # overshoot / wander.  box_angle_step=0 keeps the fixed axis-aligned stencil.
+            # A retry at a higher wp is rotated one step further, so it samples new
+            # directions instead of repeating the failed (or under-precision) stencil.
+            limits = _limits_for(wp, point)
+            mp.dps = wp
             bs = box_step(landscape, euler, point, boxsize, int(round(accuracy)), wp,
                           guess=g, eps_guess=eg, solver=solver,
                           deadline=(None if refining else deadline), verbose=False,
-                          solve_restarts=solve_restarts, angle=box_angle_step * it,
-                          beta_limits=beta_limits, root_finder=root_finder,
+                          solve_restarts=solve_restarts,
+                          angle=box_angle_step * (it + raised),
+                          beta_limits=limits, root_finder=root_finder,
                           weight_set=weight_set, in_order=in_order, strict_seq=strict_seq)
             if _timed_out():
                 return {"status": "timeout", "reason": "time limit", "iter": it,
@@ -2003,8 +2043,9 @@ def search(landscape, euler, point, boxsize, accuracy, working_precision, target
                           f"{mpmath.nstr(center[1], 12)})  box size={mpmath.nstr(boxsize, 2)}")
                     capnote = f" (capped at {cap} while exploring)" if cap and need > cap else ""
                     print(f"   (redo: wp {wp} < accuracy+log10(cond)+{GUARD_DIGITS} = "
-                          f"{need} -> raising wp to {new_wp}{capnote})")
+                          f"{need} -> raising wp to {new_wp}{capnote}; test points rotated)")
                 wp = new_wp
+                raised += 1
                 continue
             # no cloud at this wp.  If a LOWER-wp step already succeeded this iteration, a
             # precision redo has just failed (box_step is not monotone in wp -- a corner
@@ -2020,15 +2061,17 @@ def search(landscape, euler, point, boxsize, accuracy, working_precision, target
             if wp < int(mpmath.ceil(accuracy)) + GUARD_DIGITS + 24:
                 new_wp = wp + max(10, GUARD_DIGITS)
                 if verbose:
-                    print(f"   (box step failed at wp {wp}; raising wp to {new_wp} "
-                          f"and retrying)")
+                    print(f"   (box step failed at wp {wp}: {LAST_BOX_STEP_FAILURE or 'no cloud'}; "
+                          f"raising wp to {new_wp}, rotating the test points, and retrying)")
                 wp = new_wp
+                raised += 1
                 continue
             # wp is already generous -> the box is too big (corners diverge); shrink it.
             if boxsize > target * 4:
                 boxsize = boxsize / 2
                 if verbose:
-                    print(f"   (box step failed; box too large -> shrinking to "
+                    print(f"   (box step failed: {LAST_BOX_STEP_FAILURE or 'no cloud'}; "
+                          f"box too large -> shrinking to "
                           f"{mpmath.nstr(boxsize, 2)} and retrying)")
                 continue
             return {"status": "fail", "reason": "no solution", "iter": it,
@@ -2132,7 +2175,7 @@ def search(landscape, euler, point, boxsize, accuracy, working_precision, target
                       f"{mpmath.nstr(new_box, 2)} and below target {mpmath.nstr(target, 2)} "
                       f"-> converged)")
             return _finalize_coeffs({"status": "success", **reason, **last},
-                                    landscape, euler, refine_coeffs, verbose, beta_limits)
+                                    landscape, euler, refine_coeffs, verbose, _limits_for(wp, point))
 
         if not bracketed and boxsize >= wander_dist:
             # grown to the wander limit without bracketing any L-function
@@ -2176,7 +2219,7 @@ def search(landscape, euler, point, boxsize, accuracy, working_precision, target
             if stalls >= stall_patience:
                 return _finalize_coeffs(
                     {"status": "converged", "reason": "detector floor", **last},
-                    landscape, euler, refine_coeffs, verbose, beta_limits)
+                    landscape, euler, refine_coeffs, verbose, _limits_for(wp, point))
 
         prev_det = spread
         g, eg = sol["ap"], sol["epsilon"]
