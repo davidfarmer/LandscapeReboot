@@ -156,3 +156,24 @@ python3 ~/my1/refine_step.py --data Data/R0R0R0N1.jsonl --index 6 --output Data/
 
 -----
 
+SEARCH WITHOUT RE-REFINING KNOWN L-POINTS.  With --known, each candidate is compared
+with the L-points in a data file (or every *.jsonl file in a directory; format:
+~/Research/RebootOfNothing/Data/FORMAT.md), in every spelling: the spectral parameters in
+any order, or the dual (parameters negated, coefficients conjugated).  A candidate whose
+spectral parameters are within --known-spectral-tol (0.05) AND whose a_2, a_3, a_5 are
+within --known-coeff-tol (0.4) of a known L-point is reported as SKIPPED (already known)
+and not refined.  The check is made after exploration, after the one-iteration sharpen,
+and after every refinement iteration.  --on-known force refines them anyway.
+--new-finds FILE appends each newly refined L-point as a data-format entry (refine_step.py
+can refine it; a later --known can read it), and --results-log FILE appends one JSON line
+per candidate (the start of a coverage log).  The (14.14, 2.4) discovery example above is
+the known 3-1-1.1-r0e3-p2.38p14.14m16.52-0, so here it is skipped:
+
+python3 lsearch.py search --point "14.14,2.4" --conductor 1 \
+          --boxsize 1e-3 --accuracy 8 --working-precision 30 \
+          --target 1e-6 --epsilon 1 --max-iter 8 --wander-dist 0.25 \
+          --known ~/Research/RebootOfNothing/Data/R0R0R0N1.jsonl \
+          --new-finds newfinds.jsonl --results-log results.jsonl
+
+-----
+

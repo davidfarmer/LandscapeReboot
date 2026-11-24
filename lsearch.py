@@ -1628,7 +1628,7 @@ def search_landscape(landscape, euler, point, boxsize, accuracy, working_precisi
                      sharpen_iters=1, abandon_patience=6, explore_wp_cap=-1,
                      scale=mpf(3), nonneg_beta=False, root_finder=None,
                      weight_set=None, in_order=False, strict_seq=False,
-                     verbose=False, on_result=None):
+                     known=None, verbose=False, on_result=None):
     """Explore near `point` for distinct candidate solutions (varying k and random
     Broyden restarts), then refine EACH distinct candidate into an L-point.  The time
     limit guards only the exploration; refinement of a real candidate runs to completion.
@@ -1642,7 +1642,16 @@ def search_landscape(landscape, euler, point, boxsize, accuracy, working_precisi
     The distinct candidates (spectral point AND coefficients) are always listed.
     `verbose` additionally prints the per-iteration detail of each refinement.  If an
     `on_result(n, res)` callback is given it is invoked as soon as each candidate finishes
-    refining, so the caller can report results incrementally rather than only at the end."""
+    refining, so the caller can report results incrementally rather than only at the end.
+
+    `known` (a known.KnownPoints) skips candidates that are L-points already known: they
+    are checked after exploration (before the sharpening step), after sharpening (before
+    de-duplication, so a known point does not take one of the max_candidates places), and
+    after every iteration of the full refinement.  A skipped candidate is returned as a
+    result with status 'known' and the match in 'known'; each L-point refined in this call
+    is added to `known`, so a second candidate converging onto it stops too.  The full
+    resume path (all coefficients supplied) is an explicit request to refine, and is not
+    checked."""
     explore_acc = int(round(mpf(accuracy)))
     explore_wp = max(int(working_precision), 2 * explore_acc + 20)
     # cap the working precision while exploring (growth phase) by default -- <0 means AUTO
@@ -1711,6 +1720,33 @@ def search_landscape(landscape, euler, point, boxsize, accuracy, working_precisi
                                weight_set=weight_set, in_order=in_order,
                                strict_seq=strict_seq)
 
+    # Candidates that are L-points already known are not refined (see known.py): they are
+    # reported once each, as results with status 'known'.
+    refound = []
+
+    def is_known(stage, center, ap, epsilon):
+        if known is None:
+            return False
+        m = known.match(center, ap)
+        if m is None:
+            return False
+        if any(r["known"].known is m.known for r in refound):
+            print(f"  ({stage}: another candidate is the known {m.known.name()}; skipped)")
+            return True
+        res = {"status": "known", "reason": "re-found " + stage, "known": m,
+               "point": tuple(center), "secs": 0.0, "candidate": "known-%d" % (len(refound) + 1),
+               "sol": {"ap": ap, "epsilon": epsilon, "primes": sorted(ap)}}
+        refound.append(res)
+        print(f"  {stage}: candidate at ({mpmath.nstr(center[0], 10)}, "
+              f"{mpmath.nstr(center[1], 10)}) is the known L-point {m.describe()} -> skipped")
+        if on_result is not None:
+            on_result(res["candidate"], res)
+        return True
+
+    if known is not None and cands:
+        cands = [c for c in cands
+                 if not is_known("before sharpening", c["center"], c["ap"], c["epsilon"])]
+
     # (2) do ONE (sharpen_iters) refinement iteration on each candidate to sharpen its
     # centre and coefficients (the raw exploration coefficients are noisy), then
     # de-duplicate the sharpened candidates with the coefficient criterion -- collapsing
@@ -1746,6 +1782,10 @@ def search_landscape(landscape, euler, point, boxsize, accuracy, working_precisi
                       "det": r.get("det_res", mpf(1)), "box": r.get("box", boxsize),
                       "result": r if r.get("status") == "success" else None})
 
+    if known is not None:
+        sharp = [s for s in sharp
+                 if not is_known("after sharpening", s["center"], s["ap"], s["epsilon"])]
+
     sharp.sort(key=lambda s: s["det"])         # keep the lowest-detector representative
     distinct = []
     for s in sharp:
@@ -1764,9 +1804,12 @@ def search_landscape(landscape, euler, point, boxsize, accuracy, working_precisi
             vals = ", ".join(mpmath.nstr(x, 8) for x in comps)
             lbl = f"a_{p}" if len(comps) == 1 else f"p={p}"
             print(f"        {lbl} = {vals}")
+        if known is not None:     # spectrally close to a known point, other coefficients
+            for nm in known.near_misses(c["center"], c["ap"]):
+                print(f"        (near a known L-point but not it: {nm.describe()})")
 
     # (3) fully refine each distinct candidate (continuing from the sharpened state)
-    results = []
+    results = list(refound)
     for n, cand in enumerate(distinct):
         print(f"  === refining candidate {n} at ({mpmath.nstr(cand['center'][0],10)}, "
               f"{mpmath.nstr(cand['center'][1],10)}) ===")
@@ -1778,9 +1821,17 @@ def search_landscape(landscape, euler, point, boxsize, accuracy, working_precisi
                      abandon_patience=abandon_patience, explore_wp_cap=explore_wp_cap,
                      beta_limits=beta_limits, root_finder=root_finder,
                      weight_set=weight_set, in_order=in_order, strict_seq=strict_seq,
-                     refine_coeffs=refine_coeffs, verbose=verbose)
+                     refine_coeffs=refine_coeffs,
+                     known_check=(known.match if known is not None else None),
+                     verbose=verbose)
         res["secs"] = time.time() - t0
         res["candidate"] = n
+        if res.get("status") == "known":
+            print(f"  candidate {n} converged onto the known L-point {res['known'].describe()}")
+        elif known is not None and res.get("status") in ("success", "converged") \
+                and res.get("sol"):
+            # found in this run: later candidates converging onto it stop as well
+            known.add(res["point"], res["sol"]["ap"], "candidate %d of this run" % n)
         results.append(res)
         if on_result is not None:        # report each candidate as soon as it finishes
             on_result(n, res)
@@ -1816,7 +1867,7 @@ def search(landscape, euler, point, boxsize, accuracy, working_precision, target
            refine_coeffs=True, timeout=600, solve_restarts=6, abandon_patience=6,
            box_angle_step=mpf("2.39996"), explore_wp_cap=0, beta_limits=None,
            nonneg_beta=False, root_finder=None, weight_set=None, in_order=False,
-           strict_seq=False, verbose=True):
+           strict_seq=False, known_check=None, verbose=True):
     """Iterative search (Steps 1-8): move a triangular box toward an L-function, raising
     the accuracy (to tighten the spectral-parameter cloud) and the working precision (to
     keep the cloud points trustworthy) as the box shrinks.
@@ -1853,7 +1904,11 @@ def search(landscape, euler, point, boxsize, accuracy, working_precision, target
     A per-iteration progress report (spectral parameters and their precision, Euler
     coefficients, sign, accuracy, working precision, condition number, ...) is printed
     when ``verbose=True``.  For a cold search with no coefficient guess, pass
-    ``guess=None`` (the unknowns start at 0)."""
+    ``guess=None`` (the unknowns start at 0).
+
+    ``known_check(point, ap)``, if given, is called after every iteration with the cloud
+    centre and the coefficients; when it returns a match (not None) the search stops with
+    status 'known' instead of refining an L-point that is already known (see known.py)."""
     point = (mpf(point[0]), mpf(point[1]))
     boxsize = mpf(boxsize)
     target = mpf(target_box)
@@ -2040,7 +2095,16 @@ def search(landscape, euler, point, boxsize, accuracy, working_precision, target
 
         last = {"point": new_point, "box": new_box, "iter": it,
                 "accuracy": int(round(accuracy)), "wp": wp, "determination": spread,
-                "cloud_prec": cloud_prec, "det_res": det_res, "sol": sol}
+                "cloud_prec": cloud_prec, "det_res": det_res, "sol": sol, "cond": cond}
+
+        # converging onto an L-point that is already known -> stop (no point refining it)
+        if known_check is not None:
+            match = known_check(center, sol["ap"])
+            if match is not None:
+                if verbose:
+                    print("   (this is the known L-point %s -> stopping)" % match.describe())
+                return {"status": "known", "reason": "re-found during refinement",
+                        "known": match, **last}
 
         # once the box brackets the point, refine in earnest (lift the exploration limit)
         if bracketed and not refining:
@@ -2381,7 +2445,17 @@ def _search_report(res, land, a, elapsed):
     # ---- classify the outcome: name the exact trigger that ended the search ------
     # Every return path in search() sets (status, reason); map each to a distinct OUTCOME
     # line so the report always says WHICH termination condition fired.
-    if status == "success" and reason == "determination below target":
+    if status == "known":
+        kind = "known"
+        m = res["known"]
+        out.append("OUTCOME: SKIPPED (already known, %s) -- this is the known L-point %s; "
+                   "it was not refined further." % (reason, m.describe()))
+        sol = res.get("sol")
+        if sol:
+            low = sorted(sol["ap"])[:3]
+            out.append("  coefficients at this stage: " + ", ".join(
+                "a_%d = %s" % (pp, _fmt_complex(sol["ap"][pp][0], 6)) for pp in low))
+    elif status == "success" and reason == "determination below target":
         kind = "success"
         out.append("OUTCOME: SUCCESS (determination below target) -- the determination "
                    "+-%s is finer than the target %s, so the point is pinned better than "
@@ -2671,6 +2745,28 @@ def _search_cli(argv):
                         "parameters, box size, coefficients, sign, accuracy, ...).  "
                         "Without it, only the candidate list and per-candidate results "
                         "are shown.")
+    p.add_argument("--known", action="append", default=[], metavar="FILE_OR_DIR",
+                   help="L-points already known, in the data format of "
+                        "RebootOfNothing/Data/FORMAT.md: a .jsonl file, or a directory (all "
+                        "*.jsonl files below it).  May be repeated.  A candidate that is one "
+                        "of them (in any spelling: reordered spectral parameters, or the "
+                        "dual) is reported and not refined; see known.py.")
+    p.add_argument("--on-known", choices=("skip", "force"), default="skip",
+                   help="what to do with a candidate that is a known L-point: 'skip' "
+                        "(default) or 'force' (refine it anyway, as without --known)")
+    p.add_argument("--known-spectral-tol", default="0.05", metavar="D",
+                   help="a candidate matches a known L-point only if every spectral "
+                        "parameter is within D of it (default 0.05) ...")
+    p.add_argument("--known-coeff-tol", default="0.4", metavar="C",
+                   help="... and its coefficients a_2, a_3, a_5 are within C (default 0.4, "
+                        "the de-duplication tolerance)")
+    p.add_argument("--new-finds", default=None, metavar="FILE",
+                   help="append each L-point found and refined (status success or "
+                        "converged) to FILE as an entry of the data format, which "
+                        "refine_step.py can refine and --known can read")
+    p.add_argument("--results-log", default=None, metavar="FILE",
+                   help="append one JSON line per candidate to FILE: the start point, the "
+                        "outcome, the point, and the matching known L-point if any")
     a = p.parse_args(argv)
 
     import dataclasses
@@ -2708,6 +2804,18 @@ def _search_cli(argv):
         _save_used_equations(land, euler, point, a, weight_set, strict_seq,
                              nonneg_beta, root_finder)
 
+    known = None
+    if a.known:
+        import known as known_mod
+        known = known_mod.KnownPoints(fam, spectral_tol=a.known_spectral_tol,
+                                      coeff_tol=a.known_coeff_tol).load(a.known)
+        print("  known: %s%s" % (known.summary(),
+                                 "; --on-known force: they are refined anyway"
+                                 if a.on_known == "force" else ""))
+        if a.on_known == "force":
+            known = None
+    command = "python3 lsearch.py search " + " ".join(argv)
+
     t0 = time.time()
 
     # report each candidate's result block as soon as it finishes refining, and keep the
@@ -2721,6 +2829,28 @@ def _search_cli(argv):
         print()
         print(block)
         blocks.append(block)
+        status = res.get("status")
+        if a.new_finds and status in ("success", "converged") and res.get("sol"):
+            import json
+            import known as known_mod
+            entry = known_mod.new_entry(fam, res, command, point)
+            with open(a.new_finds, "a") as fh:
+                fh.write(json.dumps(entry, separators=(",", ":")) + "\n")
+            print("(new L-point %s appended to %s)" % (entry["id"], a.new_finds))
+        if a.results_log:
+            import json
+            pt = res.get("point")
+            line = {"date": time.strftime("%Y-%m-%dT%H:%M:%S"), "landscape": fam.name,
+                    "start_point": [mpmath.nstr(x, 12) for x in point],
+                    "candidate": res.get("candidate", n), "status": status,
+                    "reason": res.get("reason"),
+                    "point": [mpmath.nstr(x, 15) for x in pt] if pt is not None else None,
+                    "box": mpmath.nstr(res["box"], 3) if res.get("box") is not None else None,
+                    "seconds": round(res.get("secs") or 0.0, 1),
+                    "known": res["known"].as_dict() if res.get("known") else None,
+                    "command": command}
+            with open(a.results_log, "a") as fh:
+                fh.write(json.dumps(line) + "\n")
 
     results = search_landscape(
         land, euler, point, mpf(a.boxsize), a.accuracy, a.working_precision,
@@ -2731,7 +2861,7 @@ def _search_cli(argv):
         explore_wp_cap=a.explore_wp, scale=mpf(a.coeff_scale),
         nonneg_beta=nonneg_beta, root_finder=root_finder,
         weight_set=weight_set, in_order=(weight_set is not None), strict_seq=strict_seq,
-        verbose=a.verbose, on_result=on_result)
+        known=known, verbose=a.verbose, on_result=on_result)
     elapsed = time.time() - t0
 
     if not results:
@@ -2739,8 +2869,10 @@ def _search_cli(argv):
                    % (a.point, mpmath.nstr(mpf(a.timeout), 3)) + "=" * 68)
     else:
         succ = sum(1 for r in results if r.get("status") in ("success", "converged"))
-        summary = ("FOUND %d candidate(s); %d refined to an L-point. total time %.1f s."
-                   % (len(results), succ, elapsed))
+        nknown = sum(1 for r in results if r.get("status") == "known")
+        summary = ("FOUND %d candidate(s); %d refined to an L-point%s. total time %.1f s."
+                   % (len(results), succ,
+                      "; %d already known (not refined)" % nknown if nknown else "", elapsed))
     print()
     print(summary)
     if a.append:
