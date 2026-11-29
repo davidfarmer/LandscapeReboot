@@ -156,6 +156,7 @@ class KnownPoints:
         self.points = []
         self.files = []
         self.skipped_failed = 0
+        self.skipped_unreadable = 0
 
     # ---- loading ---------------------------------------------------------------
     def _entry_ap(self, entry):
@@ -179,7 +180,9 @@ class KnownPoints:
         """Read every entry of this landscape from the given files and directories (all
         *.jsonl files below a directory).  Failure records are skipped.  When an L-function
         appears more than once (an old entry and its refinements), the most refined
-        version is kept: the one with the longest history, the later one on a tie."""
+        version is kept: the one with the longest history, the later one on a tie.  A line
+        that is not valid JSON (the last line of a file that another job is still writing)
+        is skipped and counted."""
         files = []
         for path in paths:
             path = os.path.expanduser(path)
@@ -196,7 +199,12 @@ class KnownPoints:
                     line = line.strip()
                     if not line:
                         continue
-                    entry = json.loads(line)
+                    try:
+                        entry = json.loads(line)
+                    except ValueError:
+                        # e.g. the last line of a file another job is still writing
+                        self.skipped_unreadable += 1
+                        continue
                     if entry.get("landscape") != self.family.name:
                         continue
                     if entry.get("status") == "failed":
@@ -255,9 +263,14 @@ class KnownPoints:
                 if dc > self.coeff_tol]
 
     def summary(self):
+        notes = []
+        if self.skipped_failed:
+            notes.append("%d failure records skipped" % self.skipped_failed)
+        if self.skipped_unreadable:
+            notes.append("%d unreadable lines skipped" % self.skipped_unreadable)
         return "%d known L-points of %s from %d file(s)%s" % (
             len(self.points), self.family.name, len(self.files),
-            " (%d failure records skipped)" % self.skipped_failed if self.skipped_failed else "")
+            " (%s)" % "; ".join(notes) if notes else "")
 
 
 def _is_prime(n):
