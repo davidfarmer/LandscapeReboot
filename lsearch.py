@@ -1629,7 +1629,7 @@ def search_landscape(landscape, euler, point, boxsize, accuracy, working_precisi
                      sharpen_iters=1, abandon_patience=6, explore_wp_cap=-1,
                      scale=mpf(3), nonneg_beta=False, root_finder=None,
                      weight_set=None, in_order=False, strict_seq=False,
-                     known=None, verbose=False, on_result=None):
+                     known=None, resume=False, verbose=False, on_result=None):
     """Explore near `point` for distinct candidate solutions (varying k and random
     Broyden restarts), then refine EACH distinct candidate into an L-point.  The time
     limit guards only the exploration; refinement of a real candidate runs to completion.
@@ -1652,7 +1652,11 @@ def search_landscape(landscape, euler, point, boxsize, accuracy, working_precisi
     result with status 'known' and the match in 'known'; each L-point refined in this call
     is added to `known`, so a second candidate converging onto it stops too.  The full
     resume path (all coefficients supplied) is an explicit request to refine, and is not
-    checked."""
+    checked.
+
+    `resume=True` (with a `guess`) always takes the full resume path: refine directly from
+    (point, guess), without exploration, even when the guess lacks some significant primes
+    (those start at 0).  For refining an L-point already located, e.g. by campaign.py."""
     explore_acc = int(round(mpf(accuracy)))
     explore_wp = max(int(working_precision), 2 * explore_acc + 20)
     # cap the working precision while exploring (growth phase) by default -- <0 means AUTO
@@ -1680,13 +1684,14 @@ def search_landscape(landscape, euler, point, boxsize, accuracy, working_precisi
     # the (possibly long) high-accuracy refinement runs to completion.
     if guess is not None:
         mp.dps = explore_wp
-        sys0 = build_equation_system(landscape, euler, point, explore_acc, explore_wp,
-                                     beta_limits=beta_limits, weight_set=weight_set,
-                                     in_order=in_order, strict_seq=strict_seq)
-        # full resume if the guess covers (all but at most one of) the significant primes
-        if sys0.primes and len(set(sys0.primes) - set(guess)) <= 1:
-            print("  resume: all significant primes supplied -> refining directly "
-                  "(no random exploration, no time limit)")
+        sys0 = None if resume else build_equation_system(
+            landscape, euler, point, explore_acc, explore_wp, beta_limits=beta_limits,
+            weight_set=weight_set, in_order=in_order, strict_seq=strict_seq)
+        # full resume if the guess covers (all but at most one of) the significant primes,
+        # or if asked to (resume=True)
+        if resume or (sys0.primes and len(set(sys0.primes) - set(guess)) <= 1):
+            print("  resume: %s -> refining directly (no random exploration, no time limit)"
+                  % ("asked for (--resume)" if resume else "all significant primes supplied"))
             t0 = time.time()
             # no time limit on a resume: the point is a known L-function, so the limit
             # (which exists to abandon hopeless far points) does not apply; max_iter bounds
@@ -2807,6 +2812,10 @@ def _search_cli(argv):
                    help="append each L-point found and refined (status success or "
                         "converged) to FILE as an entry of the data format, which "
                         "refine_step.py can refine and --known can read")
+    p.add_argument("--resume", action="store_true",
+                   help="with --coeffs: refine directly from --point and --coeffs, without "
+                        "exploration, even if some significant primes are missing (they "
+                        "start at 0).  Without it a resume needs all but one of them.")
     p.add_argument("--results-log", default=None, metavar="FILE",
                    help="append one JSON line per candidate to FILE: the start point, the "
                         "outcome, the point, and the matching known L-point if any")
@@ -2904,7 +2913,8 @@ def _search_cli(argv):
         explore_wp_cap=a.explore_wp, scale=mpf(a.coeff_scale),
         nonneg_beta=nonneg_beta, root_finder=root_finder,
         weight_set=weight_set, in_order=(weight_set is not None), strict_seq=strict_seq,
-        known=known, verbose=a.verbose, on_result=on_result)
+        known=known, resume=a.resume and guess is not None, verbose=a.verbose,
+        on_result=on_result)
     elapsed = time.time() - t0
 
     if not results:
