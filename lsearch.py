@@ -1652,7 +1652,8 @@ def search_landscape(landscape, euler, point, boxsize, accuracy, working_precisi
                      target_box, restarts=20, guess=None, eps_guess=None, max_iter=40,
                      wander_dist=mpf("0.25"), timeout=600, explore_timeout=None,
                      timeout_grow_from=TIMEOUT_GROW_FROM,
-                     timeout_grow_rate=TIMEOUT_GROW_RATE, refine_coeffs=True,
+                     timeout_grow_rate=TIMEOUT_GROW_RATE, max_detector=0.5,
+                     refine_coeffs=True,
                      coeff_tol=mpf("0.4"), max_candidates=5, n_explore=12,
                      sharpen_iters=1, abandon_patience=6, explore_wp_cap=-1,
                      scale=mpf(3), nonneg_beta=False, root_finder=None,
@@ -1669,6 +1670,11 @@ def search_landscape(landscape, euler, point, boxsize, accuracy, working_precisi
     lambda <= timeout_grow_from, growing by timeout_grow_rate seconds per unit of lambda
     above that (candidate_timeout; 600 s at 20, 900 s at 25 by default), lambda being
     measured at the candidate.  With some coefficients given there are no limits.
+
+    Candidates from the exploration whose detector residual is above `max_detector`
+    (default 0.5; None or 0 keeps all) are dropped before sharpening: in the runs so far
+    real candidates had 0.005-0.06 and spurious ones mostly 1 or more, and sharpening a
+    spurious candidate costs up to its whole time limit.
     If `guess` is given (some starting coefficients) it is kept across the random restarts
     and only the remaining coefficients are randomized.  If `guess` already covers all the
     significant primes (a full RESUME), the random exploration is skipped entirely and the
@@ -1795,6 +1801,16 @@ def search_landscape(landscape, euler, point, boxsize, accuracy, working_precisi
     if known is not None and cands:
         cands = [c for c in cands
                  if not is_known("before sharpening", c["center"], c["ap"], c["epsilon"])]
+
+    # Drop candidates whose detectors are far from the floor: not worth sharpening.
+    if max_detector and cands:
+        junk = [c for c in cands if c.get("det", 0) > max_detector]
+        if junk:
+            print(f"  dropping {len(junk)} candidate(s) with detector residual above "
+                  f"{max_detector:g}: " + ", ".join(
+                      f"({mpmath.nstr(c['center'][0], 6)}, {mpmath.nstr(c['center'][1], 6)}) "
+                      f"det={mpmath.nstr(c['det'], 2)}" for c in junk))
+            cands = [c for c in cands if c.get("det", 0) <= max_detector]
 
     # (2) do ONE (sharpen_iters) refinement iteration on each candidate to sharpen its
     # centre and coefficients (the raw exploration coefficients are noisy), then
@@ -2773,6 +2789,10 @@ def _search_cli(argv):
     p.add_argument("--timeout-grow-rate", type=float, default=TIMEOUT_GROW_RATE,
                    help="seconds added to the per-candidate time limit per unit of lambda "
                         "above --timeout-grow-from (default %g)" % TIMEOUT_GROW_RATE)
+    p.add_argument("--max-detector", type=float, default=0.5,
+                   help="drop exploration candidates whose detector residual is above this "
+                        "before sharpening them (default 0.5; real candidates have had "
+                        "0.005-0.06, spurious ones mostly 1 or more).  0: keep all.")
     p.add_argument("--explore-timeout", type=float, default=None,
                    help="time limit in seconds for the exploration (default: none, so every "
                         "prime count is tried)")
@@ -2968,7 +2988,8 @@ def _search_cli(argv):
         land, euler, point, mpf(a.boxsize), a.accuracy, a.working_precision,
         mpf(a.target), restarts=a.restarts, guess=guess, eps_guess=eg,
         max_iter=a.max_iter, wander_dist=mpf(a.wander_dist), timeout=a.timeout,
-        explore_timeout=a.explore_timeout, timeout_grow_from=a.timeout_grow_from,
+        explore_timeout=a.explore_timeout, max_detector=a.max_detector,
+        timeout_grow_from=a.timeout_grow_from,
         timeout_grow_rate=a.timeout_grow_rate,
         max_candidates=a.max_candidates, n_explore=a.explore_candidates,
         sharpen_iters=a.sharpen_iters, abandon_patience=a.abandon_after,
