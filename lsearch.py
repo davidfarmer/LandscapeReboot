@@ -1622,17 +1622,60 @@ def explore_candidates(landscape, euler, point, boxsize, accuracy, working_preci
     return out
 
 
+TIMEOUT_GROW_FROM = 20      # the time limit per candidate grows above this lambda ...
+TIMEOUT_GROW_RATE = 500     # ... by this many seconds per unit of lambda (1000 s at 20 -> 3500 at 25)
+TIMEOUT_BASE = 1000         # the time limit per candidate (seconds) at lambda <= TIMEOUT_GROW_FROM
+
+
+def spectral_size(landscape, point):
+    """The size of a spectral point, as used to scale the time limit: lambda1 in the
+    spelling lambda1 >= lambda2 >= 0 (for R0R0R0, the larger of the two spectral
+    parameters with the same sign, made positive), whatever spelling `point` uses."""
+    ims = [float(mpmath.im(m)) for m in landscape.mu_from_point(point)] + \
+          [float(mpmath.im(n)) for n in landscape.nu_from_point(point)]
+    if not ims:
+        return 0.0
+    nonneg = sum(1 for x in ims if x >= 0)
+    return max(ims) if 2 * nonneg >= len(ims) else -min(ims)
+
+
+def candidate_timeout(landscape, point, base, grow_from=TIMEOUT_GROW_FROM,
+                      grow_rate=TIMEOUT_GROW_RATE):
+    """The time limit for one candidate at `point`: `base` seconds up to lambda =
+    grow_from, then grow_rate more seconds per unit of lambda (spectral_size).  None
+    (no limit) if base is None or 0."""
+    if not base:
+        return None
+    return float(base) + float(grow_rate) * max(0.0, spectral_size(landscape, point) - float(grow_from))
+
+
 def search_landscape(landscape, euler, point, boxsize, accuracy, working_precision,
                      target_box, restarts=20, guess=None, eps_guess=None, max_iter=40,
-                     wander_dist=mpf("0.25"), timeout=600, refine_coeffs=True,
+                     wander_dist=mpf("0.25"), timeout=TIMEOUT_BASE, explore_timeout=None,
+                     timeout_grow_from=TIMEOUT_GROW_FROM,
+                     timeout_grow_rate=TIMEOUT_GROW_RATE, max_detector=0.5,
+                     refine_coeffs=True,
                      coeff_tol=mpf("0.4"), max_candidates=5, n_explore=12,
                      sharpen_iters=1, abandon_patience=6, explore_wp_cap=-1,
                      scale=mpf(3), nonneg_beta=False, root_finder=None,
                      weight_set=None, in_order=False, strict_seq=False,
                      known=None, resume=False, verbose=False, on_result=None):
     """Explore near `point` for distinct candidate solutions (varying k and random
-    Broyden restarts), then refine EACH distinct candidate into an L-point.  The time
-    limit guards only the exploration; refinement of a real candidate runs to completion.
+    Broyden restarts), then refine EACH distinct candidate into an L-point.
+
+    Time limits.  The exploration has no limit unless `explore_timeout` (seconds) is
+    given: it tries every prime count k, so it does not miss candidates at the larger k
+    that a slow solve at large lambda would otherwise never reach.  Each candidate has a
+    limit for its sharpening step and for its refinement until the box first brackets the
+    point (after that a real candidate is refined to completion): `timeout` seconds at
+    lambda <= timeout_grow_from, growing by timeout_grow_rate seconds per unit of lambda
+    above that (candidate_timeout; 1000 s at 20, 3500 s at 25 by default), lambda being
+    measured at the candidate.  With some coefficients given there are no limits.
+
+    Candidates from the exploration whose detector residual is above `max_detector`
+    (default 0.5; None or 0 keeps all) are dropped before sharpening: in the runs so far
+    real candidates had 0.005-0.06 and spurious ones mostly 1 or more, and sharpening a
+    spurious candidate costs up to its whole time limit.
     If `guess` is given (some starting coefficients) it is kept across the random restarts
     and only the remaining coefficients are randomized.  If `guess` already covers all the
     significant primes (a full RESUME), the random exploration is skipped entirely and the
@@ -1666,7 +1709,7 @@ def search_landscape(landscape, euler, point, boxsize, accuracy, working_precisi
         explore_wp_cap = explore_wp + 12
     if explore_wp_cap:
         explore_wp = min(explore_wp, explore_wp_cap)
-    deadline = (time.time() + timeout) if timeout else None
+    deadline = (time.time() + explore_timeout) if explore_timeout else None
 
     # Probe the +/- phase (beta) limits ONCE, here, and thread them through exploration and
     # every refinement build: the spectral parameters barely move within a search, so there
@@ -1714,7 +1757,13 @@ def search_landscape(landscape, euler, point, boxsize, accuracy, working_precisi
     # random start is tried.  The limit exists to abandon hopeless FAR points, which does
     # not apply once the caller has given a point + partial coefficients.
     explore_deadline = None if guess is not None else deadline
-    refine_timeout = None if guess is not None else timeout
+
+    def refine_timeout(center):
+        """The time limit for the candidate at `center` (None: no limit)."""
+        if guess is not None:
+            return None
+        return candidate_timeout(landscape, center, timeout, timeout_grow_from,
+                                 timeout_grow_rate)
 
     # (1) explore BROADLY for a pool of initial candidates (n_explore, more than we will
     # finally refine, so more true L-points can be found).  The full candidate list with
@@ -1754,18 +1803,31 @@ def search_landscape(landscape, euler, point, boxsize, accuracy, working_precisi
         cands = [c for c in cands
                  if not is_known("before sharpening", c["center"], c["ap"], c["epsilon"])]
 
+    # Drop candidates whose detectors are far from the floor: not worth sharpening.
+    if max_detector and cands:
+        junk = [c for c in cands if c.get("det", 0) > max_detector]
+        if junk:
+            print(f"  dropping {len(junk)} candidate(s) with detector residual above "
+                  f"{max_detector:g}: " + ", ".join(
+                      f"({mpmath.nstr(c['center'][0], 6)}, {mpmath.nstr(c['center'][1], 6)}) "
+                      f"det={mpmath.nstr(c['det'], 2)}" for c in junk))
+            cands = [c for c in cands if c.get("det", 0) <= max_detector]
+
     # (2) do ONE (sharpen_iters) refinement iteration on each candidate to sharpen its
     # centre and coefficients (the raw exploration coefficients are noisy), then
     # de-duplicate the sharpened candidates with the coefficient criterion -- collapsing
     # those that are the same L-function -- BEFORE the expensive full refinement.
     if cands:
-        print(f"  sharpening {len(cands)} candidate(s) ({sharpen_iters} iteration each), "
-              f"then de-duplicating ...")
+        lim = refine_timeout(point)
+        print(f"  sharpening {len(cands)} candidate(s) ({sharpen_iters} iteration each"
+              + (f", time limit about {lim:.0f} s each" if lim else "")
+              + "), then de-duplicating ...")
     sharp = []
     for cand in cands:
         r = search(landscape, euler, cand["center"], boxsize, accuracy, working_precision,
                    target_box, guess=cand["ap"], eps_guess=cand["epsilon"],
-                   max_iter=sharpen_iters, wander_dist=wander_dist, timeout=refine_timeout,
+                   max_iter=sharpen_iters, wander_dist=wander_dist,
+                   timeout=refine_timeout(cand["center"]),
                    abandon_patience=0, explore_wp_cap=explore_wp_cap,
                    beta_limits=beta_limits, beta_wp=explore_wp,
                    nonneg_beta=nonneg_beta, root_finder=root_finder,
@@ -1819,13 +1881,15 @@ def search_landscape(landscape, euler, point, boxsize, accuracy, working_precisi
     # (3) fully refine each distinct candidate (continuing from the sharpened state)
     results = list(refound)
     for n, cand in enumerate(distinct):
+        lim = refine_timeout(cand["center"])
         print(f"  === refining candidate {n} at ({mpmath.nstr(cand['center'][0],10)}, "
-              f"{mpmath.nstr(cand['center'][1],10)}) ===")
+              f"{mpmath.nstr(cand['center'][1],10)})"
+              + (f", time limit {lim:.0f} s until bracketed" if lim else "") + " ===")
         t0 = time.time()
         res = search(landscape, euler, cand["center"], cand["box"], accuracy,
                      working_precision, target_box, guess=cand["ap"],
                      eps_guess=cand["epsilon"], max_iter=max_iter,
-                     wander_dist=wander_dist, timeout=refine_timeout,
+                     wander_dist=wander_dist, timeout=lim,
                      abandon_patience=abandon_patience, explore_wp_cap=explore_wp_cap,
                      beta_limits=beta_limits, beta_wp=explore_wp,
                      nonneg_beta=nonneg_beta, root_finder=root_finder,
@@ -2714,8 +2778,26 @@ def _search_cli(argv):
                    help="solve for the sign even if the landscape registry gives it")
     p.add_argument("--wander-dist", default="0.25",
                    help="abort if the centre drifts this far (absolute) from the start")
-    p.add_argument("--timeout", type=float, default=600,
-                   help="wall-clock seconds for the exploration phase only (default 600)")
+    p.add_argument("--timeout", type=float, default=TIMEOUT_BASE,
+                   help="time limit in seconds for EACH CANDIDATE (its sharpening step, and "
+                        "its refinement until the box first brackets the point) at lambda "
+                        "<= --timeout-grow-from; it grows linearly above that.  Default %g "
+                        "(%g at lambda = 25).  0: no limit.  lambda is lambda1 in the "
+                        "spelling lambda1 >= lambda2 >= 0, at the candidate."
+                        % (TIMEOUT_BASE, TIMEOUT_BASE + 5 * TIMEOUT_GROW_RATE))
+    p.add_argument("--timeout-grow-from", type=float, default=TIMEOUT_GROW_FROM,
+                   help="lambda above which the per-candidate time limit grows (default %g)"
+                        % TIMEOUT_GROW_FROM)
+    p.add_argument("--timeout-grow-rate", type=float, default=TIMEOUT_GROW_RATE,
+                   help="seconds added to the per-candidate time limit per unit of lambda "
+                        "above --timeout-grow-from (default %g)" % TIMEOUT_GROW_RATE)
+    p.add_argument("--max-detector", type=float, default=0.5,
+                   help="drop exploration candidates whose detector residual is above this "
+                        "before sharpening them (default 0.5; real candidates have had "
+                        "0.005-0.06, spurious ones mostly 1 or more).  0: keep all.")
+    p.add_argument("--explore-timeout", type=float, default=None,
+                   help="time limit in seconds for the exploration (default: none, so every "
+                        "prime count is tried)")
     p.add_argument("--restarts", type=int, default=20,
                    help="random Broyden restarts per coefficient count in exploration")
     p.add_argument("--max-candidates", type=int, default=5,
@@ -2908,6 +2990,9 @@ def _search_cli(argv):
         land, euler, point, mpf(a.boxsize), a.accuracy, a.working_precision,
         mpf(a.target), restarts=a.restarts, guess=guess, eps_guess=eg,
         max_iter=a.max_iter, wander_dist=mpf(a.wander_dist), timeout=a.timeout,
+        explore_timeout=a.explore_timeout, max_detector=a.max_detector,
+        timeout_grow_from=a.timeout_grow_from,
+        timeout_grow_rate=a.timeout_grow_rate,
         max_candidates=a.max_candidates, n_explore=a.explore_candidates,
         sharpen_iters=a.sharpen_iters, abandon_patience=a.abandon_after,
         explore_wp_cap=a.explore_wp, scale=mpf(a.coeff_scale),
@@ -2918,8 +3003,9 @@ def _search_cli(argv):
     elapsed = time.time() - t0
 
     if not results:
-        summary = ("=" * 68 + "\nNo candidate solutions found near %s within %s s.\n"
-                   % (a.point, mpmath.nstr(mpf(a.timeout), 3)) + "=" * 68)
+        summary = ("=" * 68 + "\nNo candidate solutions found near %s%s.\n"
+                   % (a.point, " within the exploration limit of %s s" % mpmath.nstr(
+                       mpf(a.explore_timeout), 3) if a.explore_timeout else "") + "=" * 68)
     else:
         succ = sum(1 for r in results if r.get("status") in ("success", "converged"))
         nknown = sum(1 for r in results if r.get("status") == "known")
