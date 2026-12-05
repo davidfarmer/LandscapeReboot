@@ -28,6 +28,11 @@ Distances.  The spectral distance is the largest difference between correspondin
 The comparison is done in ordinary floating point: the tolerances are far coarser than 16
 digits, and checking every candidate against 1050 entries must cost nothing.
 
+This module needs mpmath only for new_entry (writing a new find).  To compare points it
+needs no high precision, so a landscape can be read with light_family(name) instead of
+families.get_family(name), which imports mpmath: campaign.py does this, so that its
+bookkeeping commands run on a login node without loading the Python module the jobs use.
+
 Usage:
     known = KnownPoints(family, spectral_tol=0.05, coeff_tol=0.4)
     known.load(["Data/R0R0R0N1.jsonl"])           # files or directories
@@ -40,6 +45,7 @@ import glob
 import json
 import math
 import os
+import re
 
 DEDUP_PRIMES = 3          # as lsearch.DEDUP_PRIMES: compare a_2, a_3, a_5
 
@@ -95,6 +101,76 @@ def spectral_distance(keyA, keyB):
     if any(abs(a.real - b.real) > 1e-9 for a, b in pairs):     # different shifts: never equal
         return math.inf
     return max((abs(a.imag - b.imag) for a, b in pairs), default=0.0)
+
+
+# ---------------------------------------------------------------------------
+# A landscape read without mpmath (enough for comparing points)
+# ---------------------------------------------------------------------------
+
+_GAMMA_RE = re.compile(r"^\s*([RC])\s*\(\s*([^|]+?)\s*\|\s*(.*?)\s*\)\s*$")
+
+
+def _real(tok):
+    tok = tok.strip()
+    if "/" in tok:
+        a, b = tok.split("/")
+        return float(a) / float(b)
+    return float(tok)
+
+
+class _Obj:
+    def __init__(self, **kw):
+        self.__dict__.update(kw)
+
+
+def light_family(name, path=None):
+    """The landscape `name` from landscapes.txt (next to this file, or `path`), with just
+    what KnownPoints uses: name, landscape.mu_from_point / nu_from_point (the Gamma
+    shifts as Python complex numbers), euler.complex_unknowns_per_prime, and
+    character.label.  Reads the same registry format as families.py, without mpmath."""
+    path = path or os.path.join(os.path.dirname(os.path.abspath(__file__)), "landscapes.txt")
+    blocks, cur = {}, None
+    with open(path) as fh:
+        for raw in fh:
+            line = raw.split("#", 1)[0].rstrip()
+            if not line.strip():
+                continue
+            head = re.match(r"^\s*\[\s*landscape\s+([^\]]+?)\s*\]\s*$", line)
+            if head:
+                cur = blocks.setdefault(head.group(1).strip(), {"gamma": []})
+                continue
+            if cur is None or "=" not in line:
+                continue
+            key, val = (t.strip() for t in line.split("=", 1))
+            if key == "gamma":
+                cur["gamma"].append(val)
+            else:
+                cur[key] = val
+    if name not in blocks:
+        raise KeyError("no landscape %r in %s (available: %s)" % (name, path, ", ".join(sorted(blocks))))
+    blk = blocks[name]
+    factors = []
+    for g in blk["gamma"]:
+        m = _GAMMA_RE.match(g)
+        if not m:
+            raise ValueError("bad gamma factor %r" % g)
+        factors.append((m.group(1), _real(m.group(2)),
+                        [_real(t) for t in m.group(3).split(",") if t.strip()]))
+
+    def shifts(kind, pt):
+        return [complex(s, sum(c * float(x) for c, x in zip(cs, pt)))
+                for k, s, cs in factors if k == kind]
+
+    degree = int(blk["degree"])
+    character = (blk.get("character") or "trivial").strip()
+    conductor = int(blk.get("conductor", "1"))
+    if character in ("", "1", "%d.1" % conductor):
+        character = "trivial"
+    return _Obj(name=name,
+                landscape=_Obj(mu_from_point=lambda pt: shifts("R", pt),
+                               nu_from_point=lambda pt: shifts("C", pt)),
+                euler=_Obj(complex_unknowns_per_prime=(degree - 1) // 2),
+                character=_Obj(label=character))
 
 
 def _float_ap(ap):
