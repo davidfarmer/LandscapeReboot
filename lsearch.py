@@ -1623,7 +1623,8 @@ def explore_candidates(landscape, euler, point, boxsize, accuracy, working_preci
 
 
 TIMEOUT_GROW_FROM = 20      # the time limit per candidate grows above this lambda ...
-TIMEOUT_GROW_RATE = 60      # ... by this many seconds per unit of lambda (600 s at 20 -> 900 at 25)
+TIMEOUT_GROW_RATE = 500     # ... by this many seconds per unit of lambda (1000 s at 20 -> 3500 at 25)
+TIMEOUT_BASE = 1000         # the time limit per candidate (seconds) at lambda <= TIMEOUT_GROW_FROM
 
 
 def spectral_size(landscape, point):
@@ -1650,7 +1651,7 @@ def candidate_timeout(landscape, point, base, grow_from=TIMEOUT_GROW_FROM,
 
 def search_landscape(landscape, euler, point, boxsize, accuracy, working_precision,
                      target_box, restarts=20, guess=None, eps_guess=None, max_iter=40,
-                     wander_dist=mpf("0.25"), timeout=600, explore_timeout=None,
+                     wander_dist=mpf("0.25"), timeout=TIMEOUT_BASE, explore_timeout=None,
                      timeout_grow_from=TIMEOUT_GROW_FROM,
                      timeout_grow_rate=TIMEOUT_GROW_RATE, max_detector=0.5,
                      refine_coeffs=True,
@@ -1668,7 +1669,7 @@ def search_landscape(landscape, euler, point, boxsize, accuracy, working_precisi
     limit for its sharpening step and for its refinement until the box first brackets the
     point (after that a real candidate is refined to completion): `timeout` seconds at
     lambda <= timeout_grow_from, growing by timeout_grow_rate seconds per unit of lambda
-    above that (candidate_timeout; 600 s at 20, 900 s at 25 by default), lambda being
+    above that (candidate_timeout; 1000 s at 20, 3500 s at 25 by default), lambda being
     measured at the candidate.  With some coefficients given there are no limits.
 
     Candidates from the exploration whose detector residual is above `max_detector`
@@ -2777,12 +2778,13 @@ def _search_cli(argv):
                    help="solve for the sign even if the landscape registry gives it")
     p.add_argument("--wander-dist", default="0.25",
                    help="abort if the centre drifts this far (absolute) from the start")
-    p.add_argument("--timeout", type=float, default=600,
+    p.add_argument("--timeout", type=float, default=TIMEOUT_BASE,
                    help="time limit in seconds for EACH CANDIDATE (its sharpening step, and "
                         "its refinement until the box first brackets the point) at lambda "
-                        "<= --timeout-grow-from; it grows linearly above that.  Default 600 "
-                        "(900 at lambda = 25).  0: no limit.  lambda is lambda1 in the "
-                        "spelling lambda1 >= lambda2 >= 0, at the candidate.")
+                        "<= --timeout-grow-from; it grows linearly above that.  Default %g "
+                        "(%g at lambda = 25).  0: no limit.  lambda is lambda1 in the "
+                        "spelling lambda1 >= lambda2 >= 0, at the candidate."
+                        % (TIMEOUT_BASE, TIMEOUT_BASE + 5 * TIMEOUT_GROW_RATE))
     p.add_argument("--timeout-grow-from", type=float, default=TIMEOUT_GROW_FROM,
                    help="lambda above which the per-candidate time limit grows (default %g)"
                         % TIMEOUT_GROW_FROM)
