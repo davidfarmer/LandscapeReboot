@@ -14,12 +14,16 @@ to submit, so the number of jobs stays under the cluster's limits.
     campaign.py search-jobs DIR --retry             again, on medium, those that did not finish
     campaign.py collect DIR                         new L-points, duplicates removed
     campaign.py refine-jobs DIR A                   round A: refine each new point to 1e-10
+                                                    (on the medium queue)
     campaign.py refine-jobs DIR B                   round B: one more refine_step.py step
     campaign.py merge DIR                           final.jsonl: each new point, most refined
 
 Every command looks at what is already on disk, so it can be rerun at any time and only does
 what is missing.  Each 'search-jobs' or 'refine-jobs' prints one command to submit what it
 wrote ('source DIR/.../submit-NNN'); that file sources lists of at most 100 sbatch lines.
+
+The bookkeeping commands (everything but the jobs) need no mpmath, so they run with the
+login node's plain python3; only the jobs load the Python module (python_setup).
 
 Landscape: R0R0R0N1 for now.  The grid keeps only points with lambda1 >= lambda2 >= 0 (the
 region the old data uses: every other point is a reordering or the dual of one there).
@@ -58,6 +62,7 @@ DEFAULTS = {
     "mem_per_cpu": 8192,
     "queues": ["short", "short", "medium"],      # by list of jobs: 2/3 short, 1/3 medium
     "retry_queue": "medium",
+    "round_a_queue": "medium",                   # round A refines to 1e-10: long jobs
     "batch_size": 100,
     "search_args": "--conductor 1 --boxsize 1e-3 --accuracy 8 --working-precision 30 "
                    "--target 1e-6 --epsilon 1 --max-iter 12 --wander-dist 0.25",
@@ -370,9 +375,8 @@ def cmd_search_jobs(a):
 # ---------------------------------------------------------------------------
 
 def _known_points(cfg, paths):
-    import families
-    import known as known_mod
-    fam = families.get_family(cfg["landscape"])
+    import known as known_mod        # (light_family: no mpmath needed on the login node)
+    fam = known_mod.light_family(cfg["landscape"])
     return known_mod.KnownPoints(fam).load(paths) if paths else known_mod.KnownPoints(fam)
 
 
@@ -420,6 +424,7 @@ def cmd_collect(a):
             if entry.get("status") == "failed" or not entry.get("point"):
                 continue
             n_finds += 1
+            tag = "%s:%s" % (n, entry["id"])        # a find: its grid point and its id
             pt, ap = _point_ap(base, entry)
             if base.match(pt, ap) is not None:      # known after all (found by a later job)
                 n_known += 1
@@ -427,8 +432,8 @@ def cmd_collect(a):
             m = have.match(pt, ap)
             if m is not None:                       # an L-point collected before
                 c = by_id[m.known.id]["campaign"]
-                if entry["id"] not in c["find_ids"]:
-                    c["find_ids"].append(entry["id"])
+                if tag not in c["find_ids"]:
+                    c["find_ids"].append(tag)
                     if n not in c["found_from"]:
                         c["found_from"].append(n)
                     n_dup += 1
@@ -436,8 +441,8 @@ def cmd_collect(a):
             m = fresh.match(pt, ap)
             if m is not None:                       # another find of a point new this time
                 g = groups[int(m.known.id)]
-                if entry["id"] not in g[2]:
-                    g[2].append(entry["id"])
+                if tag not in g[2]:
+                    g[2].append(tag)
                     if n not in g[1]:
                         g[1].append(n)
                     n_dup += 1
@@ -445,7 +450,7 @@ def cmd_collect(a):
                         g[0] = entry
                 continue
             fresh.add(pt, ap, str(len(groups)))
-            groups.append([entry, [n], [entry["id"]]])
+            groups.append([entry, [n], [tag]])
 
     start = len(newpoints)
     for k, (entry, ns, ids) in enumerate(groups, start + 1):
@@ -603,7 +608,14 @@ def cmd_refine_jobs(a):
                                                   idx=idx, out=p["out"])
         jobs.append((p["job"], lambda q, p=p, body=body:
                      job_text(cfg, q, p["name"], p["stdout"], p["stderr"], body)))
-    queue = a.queue or (cfg["retry_queue"] if a.retry else None)
+    if a.queue:
+        queue = a.queue
+    elif a.retry:
+        queue = cfg["retry_queue"]
+    elif rnd == "A":
+        queue = cfg.get("round_a_queue", "medium")
+    else:
+        queue = None                     # round B: split like the search
     spath, lists = write_lists(cfg, "refine" + rnd, jobs, queue)
     print("round %s%s: %d new L-points (%s to %s)" % (
         rnd, " retry" if a.retry else "", len(todo), todo[0][0]["campaign"]["id"],
